@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile-check Python scripts
+        run: |
+          python3 -m py_compile host/als_ddc_daemon.py host/calibrate_als.py tests/test_daemon.py
+
+      - name: Run Python unit tests
+        run: |
+          python3 -m unittest discover -s tests -v
+
+      - name: Build C DRM lightmap helper (strict warnings)
+        run: |
+          gcc -O2 -Wall -Wextra -Werror -o /tmp/drm_lightmap host/drm_lightmap.c -lm
+          rm -f /tmp/drm_lightmap
+
+      - name: Validate packaging script and build .deb
+        run: |
+          bash -n packaging/build-deb.sh
+          ./packaging/build-deb.sh
+          DEB=$(ls dist/als-ddc_*.deb)
+          echo "Inspecting $DEB"
+          dpkg-deb -I "$DEB"
+          dpkg-deb -c "$DEB"
+          dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/bin/als-ddc-setup | bash -n
+          dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/lib/systemd/user/als-ddc.service | grep -qv -- '--verbose'
