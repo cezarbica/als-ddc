@@ -184,3 +184,8 @@ python3 -m unittest discover -s tests -v
 gcc -O2 -Wall -Wextra -Werror -o /tmp/drm_lightmap host/drm_lightmap.c -lm && rm -f /tmp/drm_lightmap
 bash -n packaging/build-deb.sh
 ```
+
+## Contributors
+
+- **Cezar Bica** ([@cezarbica](https://github.com/cezarbica))
+- **Gemini** — AI pair-programming assistant (firmware integration, Python daemon, C `drm_lightmap` helper, packaging, tests, CI, and documentation)
