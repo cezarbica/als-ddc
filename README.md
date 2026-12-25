@@ -1,6 +1,20 @@
-# ALS-PT19 + Digispark (DigiUSB) → Linux DDC/CI Brightness Control
+# als-ddc
 
-Reads ambient room light from an **ALS-PT19** phototransistor sensor on a **Digispark (ATtiny85)** over **DigiUSB**, and adjusts your monitor brightness on Linux using **`ddcutil`**.
+[![CI](https://github.com/cezarbica/als-ddc/actions/workflows/ci.yml/badge.svg)](https://github.com/cezarbica/als-ddc/actions/workflows/ci.yml)
+
+Ambient-light + screen-content auto-brightness controller for Linux monitors over **DDC/CI (`ddcutil`)**, powered by an **ALS-PT19** phototransistor on a **Digispark (ATtiny85)** via **DigiUSB**.
+
+## Features
+
+- **100 ms integrated firmware sampling:** continuous back-to-back ADC reads across a full 100 ms window (integer multiple of 100 Hz / 120 Hz mains flicker) emitted every ~500 ms as `seq,whole.tenths`.
+- **Non-blocking host daemon (`als-ddc-daemon`):** adaptive-polling background `DigiUSB` reader with an event-driven main loop (zero busy-wait).
+- **Anti-oscillation filtering:** 7-sample median pre-filter → 30 s linearly-weighted moving average → calibrated piecewise `log10(raw + 1)` brightness curve.
+- **Screen-content flashbang protection (`drm_lightmap`):** zero-dependency C helper using Linux DRM ioctls (`I915_GEM_MMAP_GTT` detiling with PRIME linear fallback) and cached `fb_id` mappings. Samples a sparse `32×18` grid at each monitor's native refresh rate (`--lightmap-interval auto`), emits updates only on `>30%` luminance changes (or 5 s heartbeat), and triggers instant dimming (`0.0s` debounce) when bright windows pop up in a dim room.
+- **Fast cached DDC writes with smooth ramps:** parses `ddcutil detect --brief` once to cache valid I²C buses (`--noverify --sleep-multiplier 0.1`, ~70 ms vs ~1.4 s default), refreshes buses automatically on monitor hot-plug, and transitions smoothly via interruptible brightness ramps.
+- **Per-monitor DDC quarantine:** monitors that time out are quarantined immediately until service restart; monitors hitting consecutive slow (`>= 1.0s`) or failed DDC writes (default `3`) are also quarantined so they cannot stall or spam healthy displays.
+- **Sensor & USB protections:** disconnect reconnect backoff, duplicate-`seq` / stale-data timeout (forces reconnect at `2×`), slow-data rejection, recovery sample count, and optional `--fallback-brightness`.
+- **Quiet decision logging:** `--verbose` is off by default; startup config, detected/refreshed buses, brightness change decisions (with `raw`, `avg`, `amb`, `scr`, `skew`), DDC writes, strikes, and quarantined monitors are always logged cleanly.
+- **Debian packaging & CI:** ships a `.deb` builder (`packaging/build-deb.sh`) and GitHub Actions CI (`python3 -m unittest`, strict `gcc -Wall -Wextra -Werror`, and `.deb` validation).
 
 ## 1. Wiring
 
@@ -12,78 +26,161 @@ Reads ambient room light from an **ALS-PT19** phototransistor sensor on a **Digi
 
 > On the Digispark Arduino core, `analogRead(1)` reads physical pin **P2** (`PB2` / `ADC1`).
 
-## 2. Flash the Firmware
+## 2. Install (Recommended: `.deb` Package)
 
-1. Open `firmware/als_pt19_digiusb/als_pt19_digiusb.ino` in the Arduino IDE (with the **Digistump AVR Boards** package installed).
-2. Select board: **Digispark (Default - 16.5mhz)**.
-3. Click **Upload**, and plug in the Digispark when prompted (`Plug in device now...`).
-4. Note: `DigiUSB` is bundled with the Digistump AVR Boards package.
-
-## 3. Linux Setup
-
-Install `pyusb` (and verify `ddcutil` can see your monitor):
+Build the package (requires `gcc` and `dpkg-deb`):
 
 ```bash
-sudo apt install python3-usb   # Debian/Ubuntu (or: pip install pyusb)
-ddcutil detect
-ddcutil getvcp 10
+./packaging/build-deb.sh
 ```
 
-Install the udev rule so you don't need `sudo` to read the Digispark:
+Install the generated package (replace version if bumped):
 
 ```bash
+sudo apt install ./dist/als-ddc_1.1.1_amd64.deb
+```
+
+> **Note:** When installing a local `.deb` from inside your home directory, `apt` may print a harmless `Notice: Download is performed unsandboxed as root ... '_apt'`. You can ignore it (or install with `sudo dpkg -i`).
+
+What the package installs and configures:
+- **Dependencies:** `python3 (>= 3.10)`, `python3-usb`, `ddcutil`, `libusb-0.1-4`, `arduino-cli`, `libcap2-bin`.
+- **Binaries:** `/usr/bin/als-ddc-daemon`, `/usr/bin/drm_lightmap` (granted `cap_sys_admin+ep` in `postinst` so DRM framebuffers can be read without root), `/usr/bin/als-ddc-setup`.
+- **Config:** `/lib/udev/rules.d/99-digiusb.rules`, `/usr/lib/systemd/user/als-ddc.service`, and firmware source under `/usr/share/als-ddc/firmware/als_pt19_digiusb/`.
+- **Post-install:** reloads udev rules and runs `als-ddc-setup` as your user, which **asks before recompiling/flashing** the Digispark firmware and then enables/restarts `als-ddc.service`.
+
+## 3. Updating Firmware Later
+
+During `.deb` installation/upgrades, `als-ddc-setup` prompts:
+
+```text
+==> Recompile and upload Digispark firmware now? [y/N]
+```
+
+- Answer **`N`** (or non-interactive) to keep your existing firmware and just enable/restart `als-ddc.service`.
+- Recompile and flash anytime later with:
+
+```bash
+als-ddc-setup --flash
+```
+
+All `als-ddc-setup` options:
+
+| Option | Behavior |
+| :--- | :--- |
+| *(none)* | Prompt whether to recompile & upload firmware, then enable/restart `als-ddc.service` |
+| `--flash` | Recompile & upload firmware without prompting, then enable/restart `als-ddc.service` |
+| `--skip-flash` | Install `digistump:avr` and compile firmware only (do not flash or enable service) |
+| `--skip-firmware` | Skip all firmware steps and just enable/restart `als-ddc.service` |
+
+To flash manually in the Arduino IDE instead: open `firmware/als_pt19_digiusb/als_pt19_digiusb.ino`, select **Digispark (Default - 16.5mhz)**, click **Upload**, and plug in the Digispark when prompted.
+
+## 4. Service Management & Logs
+
+`als-ddc.service` is a **systemd user service** (do **not** use `sudo`):
+
+```bash
+systemctl --user status als-ddc.service
+systemctl --user restart als-ddc.service
+journalctl --user -u als-ddc.service -f
+```
+
+Restarting the service also clears any monitors that were quarantined for bad/slow DDC responses.
+
+## 5. Manual Setup (Running from Source)
+
+```bash
+sudo apt install python3-usb ddcutil libusb-0.1-4 gcc
+gcc -O2 -Wall -Wextra -o host/drm_lightmap host/drm_lightmap.c -lm
+sudo setcap cap_sys_admin+ep host/drm_lightmap
+
 sudo cp host/99-digiusb.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules
-sudo udevadm trigger
-```
+sudo udevadm control --reload-rules && sudo udevadm trigger
 
-*(Unplug and replug the Digispark after installing the udev rule.)*
-
-Make the host script executable:
-
-```bash
-chmod +x host/als_ddc_daemon.py
-```
-
-## 4. Calibrate & Run
-
-Test sensor readings without changing monitor brightness:
-
-```bash
-./host/als_ddc_daemon.py --dry-run
-```
-
-Note the typical `raw` values in a **dark room** (`--raw-min`) and a **bright room** (`--raw-max`), then run:
-
-```bash
-./host/als_ddc_daemon.py --raw-min 20 --raw-max 700 --bri-min 10 --bri-max 100
-```
-
-For multiple monitors, pass `--display` more than once:
-
-```bash
-./host/als_ddc_daemon.py --display 1 --display 2
-```
-
-### Useful flags
-- `--gamma 0.6` — curve exponent (`<1` brightens faster in dim rooms, `1.0` linear, `>1` stays darker longer)
-- `--samples 6` — rolling average window size
-- `--hysteresis 3` — minimum `%` change before sending a `ddcutil` write
-- `--interval 0.5` — polling interval in seconds
-
-### Protection flags
-- `--stale-timeout 5.0` — mark data stale after this many seconds without a fresh frame (forces reconnect at `2×`)
-- `--slow-threshold 2.0` — reject frames whose inter-arrival gap exceeds this limit
-- `--recovery-samples 3` — consecutive healthy frames required before resuming updates after disconnect/stale/slow
-- `--fallback-brightness N` — optional brightness (`0`–`100`) to apply on disconnect/stale (default: hold last value)
-- `--usb-timeout-ms 500` — timeout per USB control transfer
-- `--ddc-timeout 5.0` — timeout per `ddcutil` command
-
-## 5. Run as a Background Service (Optional)
-
-```bash
 mkdir -p ~/.config/systemd/user
 cp host/als-ddc.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now als-ddc.service
+```
+
+Dry-run without changing monitor brightness:
+
+```bash
+./host/als_ddc_daemon.py --dry-run --verbose
+```
+
+## 6. Key CLI Flags
+
+### Curve & smoothing
+- `--curve 0.0:40,3.6:60,6.7:70,16.0:84,32.0:95,165.0:100` — piecewise `log10(raw + 1)` calibration anchors (`raw:brightness%`)
+- `--window-seconds 30` — sliding window for the linearly-weighted moving average
+- `--median-samples 7` — rolling median pre-filter size
+- `--hysteresis 3` — minimum `%` change before updating brightness
+- `--confirm-seconds 2.0` — debounce time for normal brightness changes (large jumps use `0.5s`, flashbang dims use `0.0s`)
+- `--ramp-step 4` / `--urgent-ramp-step 8` — brightness `%` step per DDC write for smooth transitions
+
+### DDC & quarantine
+- `--bus N` / `--display N` — explicit target(s); omit to auto-detect and cache valid I²C buses
+- `--ddc-timeout 5.0` — per-command `ddcutil` timeout (timeout immediately quarantines that monitor until restart)
+- `--ddc-slow-threshold 1.0` — seconds above which a single DDC write counts as slow
+- `--ddc-max-strikes 3` — consecutive slow/failed writes before quarantining a monitor until restart
+
+### Screen content skew (`drm_lightmap`)
+- `--lightmap-bin PATH` — path to `drm_lightmap` (defaults next to daemon; set `""` to disable)
+- `--lightmap-connector HDMI-A-2` — DRM connector tracked for flashbang skew
+- `--lightmap-interval auto` — sampling interval in seconds, or `auto` to match each monitor's refresh rate
+- `--content-ref 0.05` — baseline linear luminance above which skew activates
+- `--content-skew-max 25.0` — max negative brightness skew `%` for bright content in a dim room
+
+### USB & protections
+- `--usb-poll-ms 80` — idle DigiUSB polling sleep in ms
+- `--usb-timeout-ms 250` — USB control transfer timeout in ms
+- `--stale-timeout 5.0` — seconds without a fresh frame before holding brightness (forces reconnect at `2×`)
+- `--slow-threshold 4.0` — max allowed inter-arrival gap between frames
+- `--recovery-samples 3` — consecutive healthy frames required after disconnect/stale/slow
+- `--fallback-brightness N` — optional brightness (`0`–`100`) on disconnect/stale
+- `--verbose` — log every sensor reading, hold, and confirmation step
+
+## 7. Resource Usage
+
+Measured over a 5 s steady-state window on a 12-core host (`als-ddc 1.1.1`, `--verbose` off, `--lightmap-interval auto`):
+
+| Process | CPU (1 core) | CPU (all 12 cores) | RSS | Threads |
+| :--- | ---: | ---: | ---: | ---: |
+| `als-ddc-daemon` | `0.40%` | `0.03%` | `23.83 MB` | 5 |
+| `drm_lightmap` (`--interval auto`) | `2.40%` | `0.20%` | `2.41 MB` | 1 |
+| **Total** | **`2.80%`** | **`0.23%`** | **`26.24 MB`** | **6** |
+
+### How to lower usage further
+
+1. **Lower `drm_lightmap` polling rate** (biggest lever — most of the CPU is scanning framebuffers at 60 Hz):
+   - Use `--lightmap-interval 0.15` (~6.7 Hz) to drop total CPU to roughly **`0.8%`** of 1 core while keeping responsive flashbang protection.
+2. **Disable `drm_lightmap` completely** (ambient-only control):
+   - Pass `--lightmap-bin ""` to drop total CPU to roughly **`0.2%`** of 1 core and remove the helper process.
+3. **Relax DigiUSB idle polling**:
+   - Increase `--usb-poll-ms 120` (firmware sends 1 frame every 500 ms).
+4. **Keep `--verbose` disabled** (default in `1.1.1+`) to avoid continuous `journald` writes every 500 ms.
+
+To customize flags for the installed service without editing `/usr/lib/systemd/user/als-ddc.service`:
+
+```bash
+systemctl --user edit als-ddc.service
+```
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/als-ddc-daemon --curve 0.0:40,3.6:60,6.7:70,16.0:84,32.0:95,165.0:100 --window-seconds 30 --slow-threshold 4.0 --lightmap-interval 0.15
+```
+
+Then run `systemctl --user daemon-reload && systemctl --user restart als-ddc.service`.
+
+## 8. Development & Tests
+
+Run the local checks (mirrors `.github/workflows/ci.yml`):
+
+```bash
+python3 -m py_compile host/als_ddc_daemon.py host/calibrate_als.py tests/test_daemon.py
+python3 -m unittest discover -s tests -v
+gcc -O2 -Wall -Wextra -Werror -o /tmp/drm_lightmap host/drm_lightmap.c -lm && rm -f /tmp/drm_lightmap
+bash -n packaging/build-deb.sh
 ```
