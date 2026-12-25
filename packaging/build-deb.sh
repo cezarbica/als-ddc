@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_NAME="als-ddc"
-PKG_VER="1.1.1"
+PKG_VER="1.2.0"
 PKG_ARCH="$(dpkg --print-architecture)"
 STAGE_DIR="$(mktemp -d)"
 OUT_DIR="${ROOT_DIR}/dist"
@@ -198,8 +198,10 @@ if [ "$1" != "configure" ]; then
 fi
 
 if command -v setcap >/dev/null 2>&1 && [ -x /usr/bin/drm_lightmap ]; then
-    setcap cap_sys_admin+ep /usr/bin/drm_lightmap || \
-        echo "WARN: Failed to set cap_sys_admin+ep on /usr/bin/drm_lightmap; screen content skew may be disabled."
+    if ! grep -q -- '--lightmap-bin ""' /usr/lib/systemd/user/als-ddc.service 2>/dev/null; then
+        setcap cap_sys_admin+ep /usr/bin/drm_lightmap || \
+            echo "WARN: Failed to set cap_sys_admin+ep on /usr/bin/drm_lightmap; screen content skew may be disabled."
+    fi
 fi
 
 if command -v udevadm >/dev/null 2>&1; then
@@ -250,14 +252,47 @@ install -m 0644 "${ROOT_DIR}/host/99-digiusb.rules" "${STAGE_DIR}/lib/udev/rules
 install -m 0644 "${ROOT_DIR}/firmware/als_pt19_digiusb/als_pt19_digiusb.ino" \
   "${STAGE_DIR}/usr/share/als-ddc/firmware/als_pt19_digiusb/als_pt19_digiusb.ino"
 
-cat > "${STAGE_DIR}/usr/lib/systemd/user/als-ddc.service" <<'EOF'
+# Decide whether drm_lightmap should be enabled in als-ddc.service based on GPU support.
+# Override with ALS_DDC_LIGHTMAP=enabled|disabled|auto (default: auto).
+LIGHTMAP_MODE="${ALS_DDC_LIGHTMAP:-auto}"
+ENABLE_LIGHTMAP=0
+case "${LIGHTMAP_MODE}" in
+  enabled)
+    ENABLE_LIGHTMAP=1
+    echo "==> Lightmap: FORCED enabled (ALS_DDC_LIGHTMAP=enabled)"
+    ;;
+  disabled)
+    ENABLE_LIGHTMAP=0
+    echo "==> Lightmap: FORCED disabled (ALS_DDC_LIGHTMAP=disabled)"
+    ;;
+  auto)
+    if CHECK_OUT="$("${STAGE_DIR}/usr/bin/drm_lightmap" --check 2>&1)"; then
+      ENABLE_LIGHTMAP=1
+      echo "==> Lightmap: enabled (${CHECK_OUT})"
+    else
+      ENABLE_LIGHTMAP=0
+      echo "==> Lightmap: automatically disabled (${CHECK_OUT})"
+    fi
+    ;;
+  *)
+    echo "ERROR: Invalid ALS_DDC_LIGHTMAP='${LIGHTMAP_MODE}' (expected auto|enabled|disabled)" >&2
+    exit 1
+    ;;
+esac
+
+LIGHTMAP_ARGS=""
+if [[ "${ENABLE_LIGHTMAP}" -eq 0 ]]; then
+  LIGHTMAP_ARGS=' --lightmap-bin ""'
+fi
+
+cat > "${STAGE_DIR}/usr/lib/systemd/user/als-ddc.service" <<EOF
 [Unit]
 Description=Auto-adjust monitor brightness via ddcutil using ALS-PT19 DigiUSB sensor
 After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/als-ddc-daemon --curve 0.0:40,3.6:60,6.7:70,16.0:84,32.0:95,165.0:100 --window-seconds 30 --slow-threshold 4.0
+ExecStart=/usr/bin/als-ddc-daemon --curve 0.0:40,3.6:60,6.7:70,16.0:84,32.0:95,165.0:100 --window-seconds 30 --slow-threshold 4.0${LIGHTMAP_ARGS}
 Restart=on-failure
 RestartSec=3
 

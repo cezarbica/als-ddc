@@ -26,18 +26,33 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -v
 
-      - name: Build C DRM lightmap helper (strict warnings)
+      - name: Build & unit-test C DRM lightmap helper (strict warnings)
         run: |
           gcc -O2 -Wall -Wextra -Werror -o /tmp/drm_lightmap host/drm_lightmap.c -lm
-          rm -f /tmp/drm_lightmap
+          gcc -O2 -Wall -Wextra -Werror -Wno-unused-function -o /tmp/test_drm_lightmap tests/test_drm_lightmap.c -lm
+          /tmp/test_drm_lightmap
+          # Check CLI device probe exits cleanly (0 on i915, 2 on unsupported/no GPU)
+          /tmp/drm_lightmap --check || [ $? -eq 2 ]
+          rm -f /tmp/drm_lightmap /tmp/test_drm_lightmap
 
-      - name: Validate packaging script and build .deb
+      - name: Validate packaging build (lightmap enabled)
         run: |
           bash -n packaging/build-deb.sh
-          ./packaging/build-deb.sh
+          ALS_DDC_LIGHTMAP=enabled ./packaging/build-deb.sh
           DEB=$(ls dist/als-ddc_*.deb)
-          echo "Inspecting $DEB"
+          echo "Inspecting $DEB (enabled case)"
           dpkg-deb -I "$DEB"
           dpkg-deb -c "$DEB"
           dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/bin/als-ddc-setup | bash -n
-          dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/lib/systemd/user/als-ddc.service | grep -qv -- '--verbose'
+          SVC=$(dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/lib/systemd/user/als-ddc.service)
+          echo "$SVC" | grep -qv -- '--verbose'
+          echo "$SVC" | grep -qv -- '--lightmap-bin ""'
+
+      - name: Validate packaging build (lightmap disabled / unsupported GPU)
+        run: |
+          ALS_DDC_LIGHTMAP=disabled ./packaging/build-deb.sh
+          DEB=$(ls dist/als-ddc_*.deb)
+          echo "Inspecting $DEB (disabled case)"
+          SVC=$(dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/lib/systemd/user/als-ddc.service)
+          echo "$SVC" | grep -qv -- '--verbose'
+          echo "$SVC" | grep -q -- '--lightmap-bin ""'

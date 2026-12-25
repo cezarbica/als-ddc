@@ -24,7 +24,7 @@ Ambient-light + screen-content auto-brightness controller for Linux monitors ove
 | **Light sensor** | **ALS-PT19** analog ambient light sensor | Breakout board recommended (5V-compatible, includes load resistor). |
 | **USB** | Standard USB port (5V) | Needs `plugdev` / `uaccess` permission via `host/99-digiusb.rules` (no `sudo` required at runtime). |
 | **Monitor(s)** | **DDC/CI** capable display (VCP `0x10` brightness) | DDC/CI must be enabled in the monitor OSD. Connected via HDMI, DisplayPort, or USB-C DP Alt Mode with `/dev/i2c-*` access (`ddcutil detect` must report a valid display). |
-| **GPU / DRM** *(optional, for `drm_lightmap`)* | Linux KMS driver exposing `/dev/dri/card*` | **Intel (`i915`)** has full hardware detiling via `DRM_IOCTL_I915_GEM_MMAP_GTT`. Other GPUs fall back to `DRM_IOCTL_PRIME_HANDLE_TO_FD` for linear framebuffers only. Requires `cap_sys_admin+ep` on `drm_lightmap` (set by the `.deb`). Disable anytime with `--lightmap-bin ""` for ambient-only mode on any GPU. |
+| **GPU / DRM** *(optional, for `drm_lightmap`)* | Linux KMS driver exposing `/dev/dri/card*` | Defaults to `--device auto` and probes `/dev/dri/card*` via `DRM_IOCTL_VERSION`. **Intel (`i915`)** has full hardware detiling via `DRM_IOCTL_I915_GEM_MMAP_GTT`. Non-linear buffers on **AMD/NVIDIA** are skipped safely instead of reading scrambled pixels. Check your host anytime with `drm_lightmap --check`. When building the `.deb` on an unsupported GPU, `als-ddc.service` automatically disables lightmap (`--lightmap-bin ""`). |
 | **Display server** | Wayland or X11 | `drm_lightmap` reads active KMS scanout buffers directly, so it works on both Wayland and X11. |
 
 > **Tested hardware:** Intel CoffeeLake-S GT2 (UHD Graphics 630, `i915`, `/dev/dri/card1`) on Ubuntu 26.04 (GNOME/Wayland), Lenovo Q27h-10 (`/dev/i2c-2`, HDMI), Digispark ATtiny85 + ALS-PT19.
@@ -76,10 +76,15 @@ Build the package (requires `gcc` and `dpkg-deb`):
 ./packaging/build-deb.sh
 ```
 
+During packaging, `build-deb.sh` compiles `drm_lightmap` and runs `drm_lightmap --check` to detect GPU support:
+- **Supported GPU (`i915`):** `als-ddc.service` enables `drm_lightmap` automatically (and `postinst` grants `cap_sys_admin+ep`).
+- **Unsupported / missing GPU (e.g. AMD, NVIDIA, VM):** `als-ddc.service` automatically disables lightmap (`--lightmap-bin ""`) and `postinst` skips `setcap`.
+- You can override detection with `ALS_DDC_LIGHTMAP=enabled` or `ALS_DDC_LIGHTMAP=disabled`.
+
 Install the generated package (replace version if bumped):
 
 ```bash
-sudo apt install ./dist/als-ddc_1.1.1_amd64.deb
+sudo apt install ./dist/als-ddc_1.2.0_amd64.deb
 ```
 
 > **Note:** When installing a local `.deb` from inside your home directory, `apt` may print a harmless `Notice: Download is performed unsandboxed as root ... '_apt'`. You can ignore it (or install with `sudo dpkg -i`).
@@ -223,8 +228,13 @@ Run the local checks (mirrors `.github/workflows/ci.yml`):
 ```bash
 python3 -m py_compile host/als_ddc_daemon.py host/calibrate_als.py tests/test_daemon.py
 python3 -m unittest discover -s tests -v
-gcc -O2 -Wall -Wextra -Werror -o /tmp/drm_lightmap host/drm_lightmap.c -lm && rm -f /tmp/drm_lightmap
+gcc -O2 -Wall -Wextra -Werror -o /tmp/drm_lightmap host/drm_lightmap.c -lm
+gcc -O2 -Wall -Wextra -Werror -Wno-unused-function -o /tmp/test_drm_lightmap tests/test_drm_lightmap.c -lm && /tmp/test_drm_lightmap
+/tmp/drm_lightmap --check || true
+rm -f /tmp/drm_lightmap /tmp/test_drm_lightmap
 bash -n packaging/build-deb.sh
+ALS_DDC_LIGHTMAP=enabled ./packaging/build-deb.sh
+ALS_DDC_LIGHTMAP=disabled ./packaging/build-deb.sh
 ```
 
 ## Contributors

@@ -14,7 +14,7 @@
  *   sudo setcap cap_sys_admin+ep host/drm_lightmap
  *
  * Usage:
- *   ./host/drm_lightmap [--device /dev/dri/card1] [--once] [--interval 0.5]
+ *   ./host/drm_lightmap [--device auto|/dev/dri/card1] [--check] [--once] [--interval auto|0.08]
  */
 
 #define _GNU_SOURCE
@@ -59,10 +59,74 @@ typedef struct {
     size_t cached_map_size;
     uint32_t cached_w, cached_h, cached_pitch, cached_off0, cached_format;
     uint64_t cached_mod, cached_eff_mod;
+    int mod_warned;
 } conn_state_t;
 
 static conn_state_t g_conn_states[MAX_CONNS];
 static float srgb_lut[256];
+
+/* Returns 1 if the DRM kernel driver supports hardware-detiled lightmap sampling. */
+static int drm_driver_supported(const char *driver_name) {
+    if (!driver_name || !driver_name[0]) return 0;
+    return strcmp(driver_name, "i915") == 0;
+}
+
+/* Returns 1 if the framebuffer modifier can be safely read on the CPU. */
+static int drm_modifier_supported(uint64_t mod, int used_gtt) {
+    return (mod == DRM_FORMAT_MOD_LINEAR) || (used_gtt != 0);
+}
+
+static int get_drm_driver_name(int fd, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return -1;
+    out[0] = '\0';
+    struct drm_version ver;
+    memset(&ver, 0, sizeof(ver));
+    ver.name = out;
+    ver.name_len = out_sz - 1;
+    if (ioctl(fd, DRM_IOCTL_VERSION, &ver) != 0) {
+        out[0] = '\0';
+        return -1;
+    }
+    if (ver.name_len >= out_sz) ver.name_len = out_sz - 1;
+    out[ver.name_len] = '\0';
+    return 0;
+}
+
+/* Probe /dev/dri/card0..card15 and pick the first supported DRM device.
+ * Returns an open fd (>= 0) for a supported device, or -1 if none found.
+ * If an unsupported device was seen, fills first_path/first_driver for diagnostics. */
+static int open_drm_device_auto(
+    char *chosen_path, size_t path_sz,
+    char *chosen_driver, size_t driver_sz
+) {
+    char path[64];
+    char drv[64];
+    char first_path[64] = "";
+    char first_driver[64] = "";
+
+    for (int i = 0; i < 16; i++) {
+        snprintf(path, sizeof(path), "/dev/dri/card%d", i);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+
+        if (get_drm_driver_name(fd, drv, sizeof(drv)) == 0 && drv[0] != '\0') {
+            if (drm_driver_supported(drv)) {
+                snprintf(chosen_path, path_sz, "%s", path);
+                snprintf(chosen_driver, driver_sz, "%s", drv);
+                return fd;
+            }
+            if (!first_path[0]) {
+                snprintf(first_path, sizeof(first_path), "%s", path);
+                snprintf(first_driver, sizeof(first_driver), "%s", drv);
+            }
+        }
+        close(fd);
+    }
+
+    snprintf(chosen_path, path_sz, "%s", first_path);
+    snprintf(chosen_driver, driver_sz, "%s", first_driver);
+    return -1;
+}
 
 static void release_cached_fb(int fd, conn_state_t *st) {
     if (st->cached_map != NULL && st->cached_map != MAP_FAILED) {
@@ -305,6 +369,23 @@ static int sample_crtc_fb(
             close_gem_handle(fd, fb.handles[0]);
             return -1;
         }
+        if (!drm_modifier_supported(mod, used_gtt)) {
+            if (!st->mod_warned) {
+                fprintf(stderr,
+                        "warn: %s uses unsupported non-linear modifier 0x%llx without i915 GTT detiling; skipping\n",
+                        conn_name, (unsigned long long)mod);
+                st->mod_warned = 1;
+            }
+            if (prime_fd >= 0) {
+                munmap(map, map_size);
+                close(prime_fd);
+            } else {
+                munmap(map, map_size);
+            }
+            close_gem_handle(fd, fb.handles[0]);
+            return -1;
+        }
+        st->mod_warned = 0;
 
         st->cached_fb_id = fb_id;
         st->cached_handle = fb.handles[0];
@@ -514,9 +595,11 @@ static double sample_due_connectors(int fd, float change_threshold, double heart
     return next_due;
 }
 
+#ifndef DRM_LIGHTMAP_NO_MAIN
 int main(int argc, char **argv) {
-    const char *device = "/dev/dri/card1";
+    const char *device = "auto";
     int once = 0;
+    int check_only = 0;
     int auto_refresh = 0;
     double interval_s = 0.08;
     float change_threshold = 0.30f;
@@ -525,6 +608,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             device = argv[++i];
+        } else if (strcmp(argv[i], "--check") == 0) {
+            check_only = 1;
         } else if (strcmp(argv[i], "--once") == 0) {
             once = 1;
         } else if (strcmp(argv[i], "--interval") == 0 && i + 1 < argc) {
@@ -544,20 +629,66 @@ int main(int argc, char **argv) {
             if (heartbeat_s < 0.0) heartbeat_s = 0.0;
         } else {
             fprintf(stderr,
-                    "Usage: %s [--device /dev/dri/card1] [--once] [--interval auto|0.08] "
-                    "[--change-threshold 0.30] [--heartbeat 5.0]\n",
+                    "Usage: %s [--device auto|/dev/dri/card1] [--check] [--once] "
+                    "[--interval auto|0.08] [--change-threshold 0.30] [--heartbeat 5.0]\n",
                     argv[0]);
             return 1;
         }
     }
 
-    init_srgb_lut();
+    char chosen_path[64] = "";
+    char driver_name[64] = "";
+    int fd = -1;
 
-    int fd = open(device, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        fprintf(stderr, "error: cannot open %s: %s\n", device, strerror(errno));
-        return 1;
+    if (strcmp(device, "auto") == 0) {
+        fd = open_drm_device_auto(chosen_path, sizeof(chosen_path), driver_name, sizeof(driver_name));
+        if (fd < 0) {
+            if (check_only) {
+                if (chosen_path[0]) {
+                    printf("unsupported device=%s driver=%s\n", chosen_path, driver_name);
+                } else {
+                    printf("unavailable device=auto reason=no_drm_device\n");
+                }
+                return 2;
+            }
+            if (chosen_path[0]) {
+                fprintf(stderr, "error: unsupported GPU driver '%s' on %s (only i915 GTT detiling or linear buffers are supported)\n",
+                        driver_name, chosen_path);
+            } else {
+                fprintf(stderr, "error: no /dev/dri/card* DRM device found\n");
+            }
+            return 2;
+        }
+    } else {
+        fd = open(device, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            if (check_only) {
+                printf("unavailable device=%s reason=%s\n", device, strerror(errno));
+                return 2;
+            }
+            fprintf(stderr, "error: cannot open %s: %s\n", device, strerror(errno));
+            return 1;
+        }
+        snprintf(chosen_path, sizeof(chosen_path), "%s", device);
+        get_drm_driver_name(fd, driver_name, sizeof(driver_name));
+        if (!drm_driver_supported(driver_name)) {
+            if (check_only) {
+                printf("unsupported device=%s driver=%s\n", chosen_path, driver_name[0] ? driver_name : "unknown");
+                close(fd);
+                return 2;
+            }
+            fprintf(stderr, "warn: GPU driver '%s' on %s is not Intel i915; only linear scanout buffers will be read\n",
+                    driver_name[0] ? driver_name : "unknown", chosen_path);
+        }
     }
+
+    if (check_only) {
+        printf("supported device=%s driver=%s\n", chosen_path, driver_name);
+        close(fd);
+        return 0;
+    }
+
+    init_srgb_lut();
 
     double last_rescan = 0.0;
     for (;;) {
@@ -581,3 +712,4 @@ int main(int argc, char **argv) {
     close(fd);
     return 0;
 }
+#endif /* DRM_LIGHTMAP_NO_MAIN */
