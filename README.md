@@ -16,7 +16,20 @@ Ambient-light + screen-content auto-brightness controller for Linux monitors ove
 - **Quiet decision logging:** `--verbose` is off by default; startup config, detected/refreshed buses, brightness change decisions (with `raw`, `avg`, `amb`, `scr`, `skew`), DDC writes, strikes, and quarantined monitors are always logged cleanly.
 - **Debian packaging & CI:** ships a `.deb` builder (`packaging/build-deb.sh`) and GitHub Actions CI (`python3 -m unittest`, strict `gcc -Wall -Wextra -Werror`, and `.deb` validation).
 
-## 1. Wiring
+## 1. Hardware Requirements
+
+| Component | Requirement | Notes |
+| :--- | :--- | :--- |
+| **Microcontroller** | **Digispark (ATtiny85, 16.5 MHz)** | Runs V-USB (`DigiUSB`, VID:PID `16c0:05df`; Micronucleus bootloader `16d0:0753`). |
+| **Light sensor** | **ALS-PT19** analog ambient light sensor | Breakout board recommended (5V-compatible, includes load resistor). |
+| **USB** | Standard USB port (5V) | Needs `plugdev` / `uaccess` permission via `host/99-digiusb.rules` (no `sudo` required at runtime). |
+| **Monitor(s)** | **DDC/CI** capable display (VCP `0x10` brightness) | DDC/CI must be enabled in the monitor OSD. Connected via HDMI, DisplayPort, or USB-C DP Alt Mode with `/dev/i2c-*` access (`ddcutil detect` must report a valid display). |
+| **GPU / DRM** *(optional, for `drm_lightmap`)* | Linux KMS driver exposing `/dev/dri/card*` | **Intel (`i915`)** has full hardware detiling via `DRM_IOCTL_I915_GEM_MMAP_GTT`. Other GPUs fall back to `DRM_IOCTL_PRIME_HANDLE_TO_FD` for linear framebuffers only. Requires `cap_sys_admin+ep` on `drm_lightmap` (set by the `.deb`). Disable anytime with `--lightmap-bin ""` for ambient-only mode on any GPU. |
+| **Display server** | Wayland or X11 | `drm_lightmap` reads active KMS scanout buffers directly, so it works on both Wayland and X11. |
+
+> **Tested hardware:** Intel CoffeeLake-S GT2 (UHD Graphics 630, `i915`, `/dev/dri/card1`) on Ubuntu 26.04 (GNOME/Wayland), Lenovo Q27h-10 (`/dev/i2c-2`, HDMI), Digispark ATtiny85 + ALS-PT19.
+
+## 2. Wiring & Sample Schematic
 
 | ALS-PT19 | Digispark | Why |
 | :--- | :--- | :--- |
@@ -26,7 +39,36 @@ Ambient-light + screen-content auto-brightness controller for Linux monitors ove
 
 > On the Digispark Arduino core, `analogRead(1)` reads physical pin **P2** (`PB2` / `ADC1`).
 
-## 2. Install (Recommended: `.deb` Package)
+### Breakout board connection (3 wires)
+
+```text
+   Linux Host USB                 Digispark (ATtiny85)                  ALS-PT19 Breakout
+  ┌──────────────┐               ┌────────────────────┐                ┌─────────────────┐
+  │   USB Port   │═══(USB D±)═══►│ USB (16c0:05df)    │                │                 │
+  │     (5V)     │               │                    │                │                 │
+  └──────────────┘               │   5V  ─────────────┼───────────────►│ VCC             │
+                                 │                    │                │    [Phototrans.]│
+                                 │   P2 (PB2/ADC1) ◄──┼────────────────┤ OUT             │
+                                 │                    │                │                 │
+                                 │   GND ─────────────┼───────────────►│ GND             │
+                                 └────────────────────┘                └─────────────────┘
+```
+
+### Bare ALS-PT19 sensor (if not using a breakout board)
+
+If you have a bare 2-pin/SMD ALS-PT19 phototransistor instead of a breakout module, add a load resistor (`R1 ≈ 10 kΩ`) to ground to form a voltage divider (higher light → higher voltage on `P2`):
+
+```text
+        Digispark 5V ─────────► [ ALS-PT19 ] ──┬──► Digispark P2 (ADC1)
+                                (C)      (E)   │
+                                              [R1] 10 kΩ
+                                               │
+        Digispark GND ─────────────────────────┴──► GND
+```
+
+*(Optionally place a `100 nF` decoupling capacitor across `P2` and `GND` for extra analog smoothing; the firmware already integrates readings over a 100 ms window.)*
+
+## 3. Install (Recommended: `.deb` Package)
 
 Build the package (requires `gcc` and `dpkg-deb`):
 
@@ -48,7 +90,7 @@ What the package installs and configures:
 - **Config:** `/lib/udev/rules.d/99-digiusb.rules`, `/usr/lib/systemd/user/als-ddc.service`, and firmware source under `/usr/share/als-ddc/firmware/als_pt19_digiusb/`.
 - **Post-install:** reloads udev rules and runs `als-ddc-setup` as your user, which **asks before recompiling/flashing** the Digispark firmware and then enables/restarts `als-ddc.service`.
 
-## 3. Updating Firmware Later
+## 4. Updating Firmware Later
 
 During `.deb` installation/upgrades, `als-ddc-setup` prompts:
 
@@ -74,7 +116,7 @@ All `als-ddc-setup` options:
 
 To flash manually in the Arduino IDE instead: open `firmware/als_pt19_digiusb/als_pt19_digiusb.ino`, select **Digispark (Default - 16.5mhz)**, click **Upload**, and plug in the Digispark when prompted.
 
-## 4. Service Management & Logs
+## 5. Service Management & Logs
 
 `als-ddc.service` is a **systemd user service** (do **not** use `sudo`):
 
@@ -86,7 +128,7 @@ journalctl --user -u als-ddc.service -f
 
 Restarting the service also clears any monitors that were quarantined for bad/slow DDC responses.
 
-## 5. Manual Setup (Running from Source)
+## 6. Manual Setup (Running from Source)
 
 ```bash
 sudo apt install python3-usb ddcutil libusb-0.1-4 gcc
@@ -108,7 +150,7 @@ Dry-run without changing monitor brightness:
 ./host/als_ddc_daemon.py --dry-run --verbose
 ```
 
-## 6. Key CLI Flags
+## 7. Key CLI Flags
 
 ### Curve & smoothing
 - `--curve 0.0:40,3.6:60,6.7:70,16.0:84,32.0:95,165.0:100` — piecewise `log10(raw + 1)` calibration anchors (`raw:brightness%`)
@@ -140,7 +182,7 @@ Dry-run without changing monitor brightness:
 - `--fallback-brightness N` — optional brightness (`0`–`100`) on disconnect/stale
 - `--verbose` — log every sensor reading, hold, and confirmation step
 
-## 7. Resource Usage
+## 8. Resource Usage
 
 Measured over a 5 s steady-state window on a 12-core host (`als-ddc 1.1.1`, `--verbose` off, `--lightmap-interval auto`):
 
@@ -174,7 +216,7 @@ ExecStart=/usr/bin/als-ddc-daemon --curve 0.0:40,3.6:60,6.7:70,16.0:84,32.0:95,1
 
 Then run `systemctl --user daemon-reload && systemctl --user restart als-ddc.service`.
 
-## 8. Development & Tests
+## 9. Development & Tests
 
 Run the local checks (mirrors `.github/workflows/ci.yml`):
 
