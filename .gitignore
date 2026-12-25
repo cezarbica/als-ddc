@@ -1,0 +1,21 @@
+# Build artifacts & compiled binaries
+dist/
+host/drm_lightmap
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Arduino build outputs
+build/
+*.hex
+*.elf
+
+# Local calibration snapshot (optional)
+# host/calibration.json
+
+# OS / editor files
+.DS_Store
+*.swp
+*~

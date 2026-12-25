@@ -1,0 +1,64 @@
+{
+  "method": "home_assistant_automated_sweep_100ms_firmware",
+  "entities": [
+    "light.aplica_birou",
+    "light.shellycolorbulb_483fda9280b6"
+  ],
+  "steps": {
+    "both_off": {
+      "aplica_birou": "off",
+      "shellycolorbulb": "off",
+      "samples": 7,
+      "min": 0.0,
+      "median": 0.0,
+      "mean": 0.0,
+      "max": 0.0
+    },
+    "shelly_25pct": {
+      "aplica_birou": "off",
+      "shellycolorbulb": "25% @ 4167K",
+      "samples": 7,
+      "min": 0.1,
+      "median": 0.1,
+      "mean": 0.1,
+      "max": 0.1
+    },
+    "shelly_100pct": {
+      "aplica_birou": "off",
+      "shellycolorbulb": "100% @ 4167K",
+      "samples": 7,
+      "min": 3.6,
+      "median": 3.6,
+      "mean": 3.6,
+      "max": 3.6
+    },
+    "aplica_25pct": {
+      "aplica_birou": "25% @ 6500K",
+      "shellycolorbulb": "off",
+      "samples": 7,
+      "min": 6.7,
+      "median": 6.7,
+      "mean": 6.7,
+      "max": 6.7
+    },
+    "both_50pct": {
+      "aplica_birou": "50% @ 6500K",
+      "shellycolorbulb": "50% @ 4167K",
+      "samples": 7,
+      "min": 15.9,
+      "median": 16.0,
+      "mean": 15.99,
+      "max": 16.0
+    },
+    "both_100pct_6500k": {
+      "aplica_birou": "100% @ 6500K",
+      "shellycolorbulb": "100% @ 6500K",
+      "samples": 7,
+      "min": 31.5,
+      "median": 32.0,
+      "mean": 31.94,
+      "max": 32.1
+    }
+  },
+  "recommended_curve": "0.0:40,3.6:60,6.7:70,16.0:84,32.0:95,165.0:100"
+}
