@@ -746,7 +746,8 @@ class AsyncDDCWriter:
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
-        self._buses_dirty = not self.explicit_buses and not self.displays
+        self._auto_detect = not self.explicit_buses and not self.displays
+        self._buses_dirty = self._auto_detect
         self._cached_buses: list[int] = list(self.explicit_buses)
         self._pending: Optional[int] = None
         self._pending_urgent = False
@@ -784,7 +785,19 @@ class AsyncDDCWriter:
         """Update per-monitor health tracking. Returns True if at least one monitor succeeded."""
         any_ok = False
         for key, (ok, elapsed, err) in results.items():
+            # In auto-detect mode, "default" is only a temporary uncached fallback
+            # (e.g. when /dev/i2c-* ACLs weren't ready at startup). Never quarantine it,
+            # because scanning all buses without --bus is inherently slow (>1.0s).
+            is_auto_fallback = self._auto_detect and key == "default"
             if not ok:
+                if is_auto_fallback:
+                    self._slow_strikes[key] = 0
+                    print(
+                        f"[ddc] {key} (uncached fallback) failed: {err}; will re-detect buses",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
                 if err == "timeout":
                     self._quarantine(key, f"timed out after {elapsed:.2f}s (limit {self.ddc_timeout:.1f}s)")
                 else:
@@ -802,6 +815,15 @@ class AsyncDDCWriter:
 
             any_ok = True
             self._fail_strikes[key] = 0
+            if is_auto_fallback:
+                self._slow_strikes[key] = 0
+                if not self.dry_run and elapsed >= self.slow_threshold_s:
+                    print(
+                        f"[ddc] {key} (uncached fallback) was slow ({elapsed:.2f}s); "
+                        "will re-detect buses to cache fast --bus target",
+                        flush=True,
+                    )
+                continue
             if not self.dry_run and elapsed >= self.slow_threshold_s:
                 strikes = self._slow_strikes.get(key, 0) + 1
                 self._slow_strikes[key] = strikes
@@ -945,6 +967,7 @@ class AsyncDDCWriter:
                 else:
                     next_val = current + (step if diff > 0 else -step)
 
+            used_fallback = self._auto_detect and not buses
             results = set_monitor_brightness_detailed(
                 next_val,
                 self.displays,
@@ -956,26 +979,39 @@ class AsyncDDCWriter:
             )
             any_ok = self._record_results(results)
 
-            # Only re-scan buses if every attempted monitor failed
-            if not any_ok and not self.explicit_buses and not self.displays:
-                buses = self._refresh_buses()
+            # Re-scan buses if every attempted monitor failed; only retry immediately
+            # when bus detection actually discovered concrete bus targets (avoids
+            # double-striking uncached "default" in the same millisecond on EACCES).
+            if not any_ok and self._auto_detect:
+                new_buses = self._refresh_buses()
                 with self._lock:
                     quarantined_keys = set(self._quarantined.keys())
-                retry_targets = [
-                    k for k, _ in _ddc_targets(self.displays, buses, self.fast_mode)
-                    if k not in quarantined_keys
-                ]
-                if retry_targets:
-                    results = set_monitor_brightness_detailed(
-                        next_val,
-                        self.displays,
-                        buses,
-                        self.dry_run,
-                        self.ddc_timeout,
-                        self.fast_mode,
-                        skip_targets=quarantined_keys,
-                    )
-                    any_ok = self._record_results(results)
+                if new_buses:
+                    buses = new_buses
+                    used_fallback = False
+                    retry_targets = [
+                        k for k, _ in _ddc_targets(self.displays, buses, self.fast_mode)
+                        if k not in quarantined_keys
+                    ]
+                    if retry_targets:
+                        results = set_monitor_brightness_detailed(
+                            next_val,
+                            self.displays,
+                            buses,
+                            self.dry_run,
+                            self.ddc_timeout,
+                            self.fast_mode,
+                            skip_targets=quarantined_keys,
+                        )
+                        any_ok = self._record_results(results)
+                else:
+                    with self._lock:
+                        self._buses_dirty = True
+            elif used_fallback:
+                # A write succeeded on uncached "default"; re-detect on the next cycle
+                # so future writes switch to fast cached --bus targets (~70 ms).
+                with self._lock:
+                    self._buses_dirty = True
 
             last_write_at = time.monotonic()
             if any_ok:
@@ -994,7 +1030,7 @@ class AsyncDDCWriter:
                         print(f"[ddc] setvcp 10 {next_val}{bus_tag} (ramp -> {target}%)", flush=True)
             else:
                 # Avoid tight retry loop if remaining monitors are unreachable
-                self._stop.wait(timeout=1.0)
+                self._stop.wait(timeout=2.0 if used_fallback else 1.0)
 
 
 class AsyncLightmapReader:
@@ -1071,68 +1107,108 @@ class AsyncLightmapReader:
             "--heartbeat",
             "5.0",
         ]
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,
-            )
-            self._proc = proc
-        except OSError as exc:
-            print(f"[warn] drm_lightmap disabled ({exc})", file=sys.stderr, flush=True)
-            self.available = False
-            return
+        backoff_s = 2.0
+        max_backoff_s = 30.0
+        retrying = False
 
-        assert proc.stdout is not None
-        for line in proc.stdout:
+        while not self._stop.is_set():
+            started_at = time.monotonic()
+            saw_sample = False
+            proc: Optional[subprocess.Popen[str]] = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                self._proc = proc
+            except OSError as exc:
+                print(f"[warn] drm_lightmap disabled ({exc})", file=sys.stderr, flush=True)
+                self.available = False
+                return
+
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if self._stop.is_set():
+                        break
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        data = json.loads(line)
+                        conn = data.get("connector")
+                        if isinstance(conn, str):
+                            if not saw_sample:
+                                saw_sample = True
+                                if retrying:
+                                    print("[info] drm_lightmap recovered and streaming.", flush=True)
+                                    retrying = False
+                            now_m = time.monotonic()
+                            changed_set: Optional[tuple[frozenset[str], frozenset[str]]] = None
+                            with self._lock:
+                                self._latest[conn] = data
+                                self._last_seen_at[conn] = now_m
+                                # Prune connectors silent past 2x heartbeat (unplugged monitor)
+                                stale_after = max(12.0, self.interval_s * 6.0)
+                                current = frozenset(
+                                    k for k, ts in self._last_seen_at.items() if now_m - ts <= stale_after
+                                )
+                                if current != self._active_connectors:
+                                    if self._active_connectors:
+                                        changed_set = (self._active_connectors, current)
+                                    self._active_connectors = current
+                                    for k in list(self._latest.keys()):
+                                        if k not in current:
+                                            self._latest.pop(k, None)
+                                            self._last_seen_at.pop(k, None)
+                            if changed_set is not None and callable(self._on_connectors_changed):
+                                self._on_connectors_changed(changed_set[0], changed_set[1])
+                            # Immediately wake main loop when tracked monitor jumps brighter (flashbang)
+                            if callable(self._on_update) and (
+                                self._connector is None or conn == self._connector
+                            ):
+                                mean_l = float(data.get("luma_mean", 0.0))
+                                p90_l = float(data.get("luma_p90", mean_l))
+                                score = 0.65 * mean_l + 0.35 * p90_l
+                                prev = self._last_score
+                                self._last_score = score
+                                if score - prev >= 0.04 or (score > 0.10 and score < prev - 0.08):
+                                    self._on_update()
+                    except json.JSONDecodeError:
+                        continue
+            finally:
+                rc = proc.wait()
+                self._proc = None
+
             if self._stop.is_set():
                 break
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                data = json.loads(line)
-                conn = data.get("connector")
-                if isinstance(conn, str):
-                    now_m = time.monotonic()
-                    changed_set: Optional[tuple[frozenset[str], frozenset[str]]] = None
-                    with self._lock:
-                        self._latest[conn] = data
-                        self._last_seen_at[conn] = now_m
-                        # Prune connectors silent past 2x heartbeat (unplugged monitor)
-                        stale_after = max(12.0, self.interval_s * 6.0)
-                        current = frozenset(
-                            k for k, ts in self._last_seen_at.items() if now_m - ts <= stale_after
-                        )
-                        if current != self._active_connectors:
-                            if self._active_connectors:
-                                changed_set = (self._active_connectors, current)
-                            self._active_connectors = current
-                            for k in list(self._latest.keys()):
-                                if k not in current:
-                                    self._latest.pop(k, None)
-                                    self._last_seen_at.pop(k, None)
-                    if changed_set is not None and callable(self._on_connectors_changed):
-                        self._on_connectors_changed(changed_set[0], changed_set[1])
-                    # Immediately wake main loop when tracked monitor jumps brighter (flashbang)
-                    if callable(self._on_update) and (
-                        self._connector is None or conn == self._connector
-                    ):
-                        mean_l = float(data.get("luma_mean", 0.0))
-                        p90_l = float(data.get("luma_p90", mean_l))
-                        score = 0.65 * mean_l + 0.35 * p90_l
-                        prev = self._last_score
-                        self._last_score = score
-                        if score - prev >= 0.04 or (score > 0.10 and score < prev - 0.08):
-                            self._on_update()
-            except json.JSONDecodeError:
-                continue
 
-        if not self._stop.is_set():
-            print("[warn] drm_lightmap exited unexpectedly; continuing with ambient-only control.", file=sys.stderr, flush=True)
-            self.available = False
+            # Exit code 2 means unsupported GPU or no /dev/dri/card* device (permanent).
+            if rc == 2 and not saw_sample:
+                print(
+                    "[warn] drm_lightmap reported unsupported/unavailable GPU (exit 2); "
+                    "continuing with ambient-only control.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                self.available = False
+                return
+
+            if saw_sample or (time.monotonic() - started_at) >= 10.0:
+                backoff_s = 2.0
+
+            retrying = True
+            print(
+                f"[warn] drm_lightmap exited unexpectedly (rc={rc}); retrying in {backoff_s:.0f}s...",
+                file=sys.stderr,
+                flush=True,
+            )
+            if self._stop.wait(timeout=backoff_s):
+                break
+            backoff_s = min(max_backoff_s, backoff_s * 2.0)
 
 
 def compute_content_skew(

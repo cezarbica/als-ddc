@@ -47,6 +47,8 @@ jobs:
           SVC=$(dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/lib/systemd/user/als-ddc.service)
           echo "$SVC" | grep -qv -- '--verbose'
           echo "$SVC" | grep -qv -- '--lightmap-bin ""'
+          echo "$SVC" | grep -q 'PartOf=graphical-session.target'
+          echo "$SVC" | grep -q 'WantedBy=graphical-session.target'
 
       - name: Validate packaging build (lightmap disabled / unsupported GPU)
         run: |
@@ -56,3 +58,5 @@ jobs:
           SVC=$(dpkg-deb --fsys-tarfile "$DEB" | tar -xO ./usr/lib/systemd/user/als-ddc.service)
           echo "$SVC" | grep -qv -- '--verbose'
           echo "$SVC" | grep -q -- '--lightmap-bin ""'
+          echo "$SVC" | grep -q 'PartOf=graphical-session.target'
+          echo "$SVC" | grep -q 'WantedBy=graphical-session.target'

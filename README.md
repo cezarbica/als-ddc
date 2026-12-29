@@ -84,7 +84,7 @@ During packaging, `build-deb.sh` compiles `drm_lightmap` and runs `drm_lightmap 
 Install the generated package (replace version if bumped):
 
 ```bash
-sudo apt install ./dist/als-ddc_1.2.0_amd64.deb
+sudo apt install ./dist/als-ddc_1.2.1_amd64.deb
 ```
 
 > **Note:** When installing a local `.deb` from inside your home directory, `apt` may print a harmless `Notice: Download is performed unsandboxed as root ... '_apt'`. You can ignore it (or install with `sudo dpkg -i`).

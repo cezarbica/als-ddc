@@ -198,6 +198,142 @@ class TestDDCQuarantine(unittest.TestCase):
         self.assertIn("bus=4", w.quarantined)
         self.assertNotIn("bus=2", w.quarantined)
 
+    def test_auto_detect_default_fallback_is_not_quarantined(self) -> None:
+        w = m.AsyncDDCWriter([], [], dry_run=False, ddc_timeout=5.0, slow_threshold_s=1.0, max_strikes=3)
+        for _ in range(5):
+            self.assertFalse(w._record_results({"default": (False, 0.05, "EACCES")}))
+        for _ in range(5):
+            self.assertTrue(w._record_results({"default": (True, 1.8, "")}))
+        self.assertNotIn("default", w.quarantined)
+
+        # Explicit target mode still quarantines "default" normally
+        w_explicit = m.AsyncDDCWriter(["1"], [], dry_run=False, ddc_timeout=5.0, slow_threshold_s=1.0, max_strikes=3)
+        for _ in range(3):
+            w_explicit._record_results({"default": (True, 1.8, "")})
+        self.assertIn("default", w_explicit.quarantined)
+
+
+class TestBootResilience(unittest.TestCase):
+    def test_writer_refreshes_buses_after_default_fallback_write(self) -> None:
+        w = m.AsyncDDCWriter([], [], dry_run=False, ddc_timeout=5.0, min_interval_s=0.0, slow_threshold_s=1.0, max_strikes=3)
+        calls: list[list[int]] = []
+        detect_calls = 0
+
+        def fake_detect(timeout_s: float = 10.0) -> list[int]:
+            nonlocal detect_calls
+            detect_calls += 1
+            return [] if detect_calls == 1 else [2]
+
+        def fake_set(brightness, displays, buses, dry_run, ddc_timeout, fast_mode=True, skip_targets=None):
+            calls.append(list(buses))
+            if not buses:
+                return {"default": (True, 1.5, "")}
+            return {f"bus={buses[0]}": (True, 0.07, "")}
+
+        orig_detect = m.detect_ddc_buses
+        orig_set = m.set_monitor_brightness_detailed
+        try:
+            m.detect_ddc_buses = fake_detect
+            m.set_monitor_brightness_detailed = fake_set
+            w.start()
+            w.submit(50)
+            import time
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and w._last_applied != 50:
+                time.sleep(0.01)
+            self.assertEqual(calls[0], [])
+            # Either still dirty (pending next cycle) or already refreshed to [2]
+            self.assertTrue(w._buses_dirty or w._cached_buses == [2])
+
+            w.submit(55)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and w._last_applied != 55:
+                time.sleep(0.01)
+            self.assertEqual(calls[1], [2])
+            self.assertEqual(w._cached_buses, [2])
+            self.assertNotIn("default", w.quarantined)
+        finally:
+            w.stop()
+            m.detect_ddc_buses = orig_detect
+            m.set_monitor_brightness_detailed = orig_set
+
+    def test_lightmap_retries_transient_exit_and_stops_on_exit_2(self) -> None:
+        import io
+        import threading
+
+        class FakeProc:
+            def __init__(self, lines: list[str], rc: int) -> None:
+                self.stdout = io.StringIO("".join(lines))
+                self._rc = rc
+
+            def poll(self):
+                return self._rc
+
+            def wait(self, timeout=None):
+                return self._rc
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        # Case 1: transient exit 1 retries and recovers
+        seq = [
+            FakeProc([], rc=1),
+            FakeProc(['{"connector":"HDMI-A-2","luma_mean":0.1,"luma_p90":0.2}\n'], rc=0),
+        ]
+        spawn_count = 0
+        got_sample = threading.Event()
+
+        def fake_popen(*args, **kwargs):
+            nonlocal spawn_count
+            p = seq[min(spawn_count, len(seq) - 1)]
+            spawn_count += 1
+            return p
+
+        orig_popen = m.subprocess.Popen
+        reader = m.AsyncLightmapReader("/bin/true", interval_spec="auto", on_update=got_sample.set, connector="HDMI-A-2")
+        reader.available = True
+        orig_wait = reader._stop.wait
+        reader._stop.wait = lambda timeout=None: orig_wait(timeout=0.01 if spawn_count < 2 else timeout)
+        try:
+            m.subprocess.Popen = fake_popen
+            t = threading.Thread(target=reader._run, daemon=True)
+            t.start()
+            self.assertTrue(got_sample.wait(timeout=2.0))
+            self.assertGreaterEqual(spawn_count, 2)
+            reader.stop()
+            t.join(timeout=2.0)
+        finally:
+            m.subprocess.Popen = orig_popen
+
+        # Case 2: exit code 2 (unsupported GPU) stops permanently without retrying
+        spawn_count_2 = 0
+
+        def fake_popen_2(*args, **kwargs):
+            nonlocal spawn_count_2
+            spawn_count_2 += 1
+            return FakeProc([], rc=2)
+
+        reader2 = m.AsyncLightmapReader("/bin/true", interval_spec="auto")
+        reader2.available = True
+        try:
+            m.subprocess.Popen = fake_popen_2
+            reader2._run()
+        finally:
+            m.subprocess.Popen = orig_popen
+        self.assertEqual(spawn_count_2, 1)
+        self.assertFalse(reader2.available)
+
+    def test_service_unit_targets_graphical_session(self) -> None:
+        svc_path = os.path.join(HOST_DIR, "als-ddc.service")
+        with open(svc_path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("PartOf=graphical-session.target", text)
+        self.assertIn("After=graphical-session.target", text)
+        self.assertIn("WantedBy=graphical-session.target", text)
+
 
 if __name__ == "__main__":
     unittest.main()

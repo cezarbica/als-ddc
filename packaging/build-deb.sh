@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_NAME="als-ddc"
-PKG_VER="1.2.0"
+PKG_VER="1.2.1"
 PKG_ARCH="$(dpkg --print-architecture)"
 STAGE_DIR="$(mktemp -d)"
 OUT_DIR="${ROOT_DIR}/dist"
@@ -171,7 +171,7 @@ fi
 
 if [[ -n "${XDG_RUNTIME_DIR:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
   systemctl --user daemon-reload
-  systemctl --user enable "${SERVICE_NAME}"
+  systemctl --user reenable "${SERVICE_NAME}"
   systemctl --user restart "${SERVICE_NAME}"
   echo "==> Done! ${SERVICE_NAME} is enabled and running."
 else
@@ -288,6 +288,7 @@ fi
 cat > "${STAGE_DIR}/usr/lib/systemd/user/als-ddc.service" <<EOF
 [Unit]
 Description=Auto-adjust monitor brightness via ddcutil using ALS-PT19 DigiUSB sensor
+PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
@@ -297,7 +298,7 @@ Restart=on-failure
 RestartSec=3
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target
 EOF
 chmod 0644 "${STAGE_DIR}/usr/lib/systemd/user/als-ddc.service"
 
