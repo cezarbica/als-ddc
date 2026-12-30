@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_NAME="als-ddc"
-PKG_VER="1.2.1"
+PKG_VER="1.2.2"
 PKG_ARCH="$(dpkg --print-architecture)"
 STAGE_DIR="$(mktemp -d)"
 OUT_DIR="${ROOT_DIR}/dist"
@@ -162,6 +162,12 @@ else
 fi
 
 echo "==> [4/4] Enabling and starting/restarting ${SERVICE_NAME}..."
+STALE_LINK="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user/default.target.wants/${SERVICE_NAME}"
+if [[ -L "${STALE_LINK}" || -e "${STALE_LINK}" ]]; then
+  echo "    Removing legacy symlink ${STALE_LINK}..."
+  rm -f "${STALE_LINK}"
+fi
+
 if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
   USER_UID="$(id -u)"
   if [[ -d "/run/user/${USER_UID}" ]]; then
@@ -238,6 +244,7 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ] && id "$TARGET_USER" >/dev/null 2>&1; then
         TARGET_UID="$(id -u "$TARGET_USER")"
         su - "$TARGET_USER" -c "XDG_RUNTIME_DIR=/run/user/${TARGET_UID} systemctl --user disable --now als-ddc.service" >/dev/null 2>&1 || true
+        su - "$TARGET_USER" -c "rm -f \"\${XDG_CONFIG_HOME:-\${HOME}/.config}/systemd/user/default.target.wants/als-ddc.service\"" >/dev/null 2>&1 || true
     fi
 fi
 exit 0

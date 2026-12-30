@@ -92,30 +92,50 @@ static int get_drm_driver_name(int fd, char *out, size_t out_sz) {
     return 0;
 }
 
+/* Exit code when auto-probing finds no supported DRM device:
+ *   1 = transient permission error (EACCES/EPERM, e.g. waiting for seat ACL) -> retry
+ *   2 = permanent unsupported GPU driver or no /dev/dri/card* device -> stop */
+static int drm_auto_open_exit_code(int saw_eacces) {
+    return saw_eacces ? 1 : 2;
+}
+
 /* Probe /dev/dri/card0..card15 and pick the first supported DRM device.
  * Returns an open fd (>= 0) for a supported device, or -1 if none found.
- * If an unsupported device was seen, fills first_path/first_driver for diagnostics. */
+ * If an unsupported device was seen, fills chosen_path/chosen_driver for diagnostics.
+ * Sets *saw_eacces_out to 1 if any /dev/dri/card* failed open() with EACCES/EPERM. */
 static int open_drm_device_auto(
     char *chosen_path, size_t path_sz,
-    char *chosen_driver, size_t driver_sz
+    char *chosen_driver, size_t driver_sz,
+    int *saw_eacces_out
 ) {
     char path[64];
     char drv[64];
     char first_path[64] = "";
     char first_driver[64] = "";
+    int saw_eacces = 0;
 
     for (int i = 0; i < 16; i++) {
         snprintf(path, sizeof(path), "/dev/dri/card%d", i);
         int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
+        if (fd < 0) {
+            if (errno == EACCES || errno == EPERM) {
+                saw_eacces = 1;
+                if (!first_path[0]) {
+                    snprintf(first_path, sizeof(first_path), "%s", path);
+                    snprintf(first_driver, sizeof(first_driver), "permission_denied");
+                }
+            }
+            continue;
+        }
 
         if (get_drm_driver_name(fd, drv, sizeof(drv)) == 0 && drv[0] != '\0') {
             if (drm_driver_supported(drv)) {
                 snprintf(chosen_path, path_sz, "%s", path);
                 snprintf(chosen_driver, driver_sz, "%s", drv);
+                if (saw_eacces_out) *saw_eacces_out = saw_eacces;
                 return fd;
             }
-            if (!first_path[0]) {
+            if (!first_path[0] || strcmp(first_driver, "permission_denied") == 0) {
                 snprintf(first_path, sizeof(first_path), "%s", path);
                 snprintf(first_driver, sizeof(first_driver), "%s", drv);
             }
@@ -125,6 +145,7 @@ static int open_drm_device_auto(
 
     snprintf(chosen_path, path_sz, "%s", first_path);
     snprintf(chosen_driver, driver_sz, "%s", first_driver);
+    if (saw_eacces_out) *saw_eacces_out = saw_eacces;
     return -1;
 }
 
@@ -641,30 +662,39 @@ int main(int argc, char **argv) {
     int fd = -1;
 
     if (strcmp(device, "auto") == 0) {
-        fd = open_drm_device_auto(chosen_path, sizeof(chosen_path), driver_name, sizeof(driver_name));
+        int saw_eacces = 0;
+        fd = open_drm_device_auto(chosen_path, sizeof(chosen_path), driver_name, sizeof(driver_name), &saw_eacces);
         if (fd < 0) {
+            int exit_rc = drm_auto_open_exit_code(saw_eacces);
             if (check_only) {
-                if (chosen_path[0]) {
+                if (saw_eacces) {
+                    printf("unavailable device=%s reason=permission_denied\n",
+                           chosen_path[0] ? chosen_path : "auto");
+                } else if (chosen_path[0]) {
                     printf("unsupported device=%s driver=%s\n", chosen_path, driver_name);
                 } else {
                     printf("unavailable device=auto reason=no_drm_device\n");
                 }
-                return 2;
+                return exit_rc;
             }
-            if (chosen_path[0]) {
+            if (saw_eacces) {
+                fprintf(stderr, "error: permission denied opening %s (waiting for seat ACL?)\n",
+                        chosen_path[0] ? chosen_path : "/dev/dri/card*");
+            } else if (chosen_path[0]) {
                 fprintf(stderr, "error: unsupported GPU driver '%s' on %s (only i915 GTT detiling or linear buffers are supported)\n",
                         driver_name, chosen_path);
             } else {
                 fprintf(stderr, "error: no /dev/dri/card* DRM device found\n");
             }
-            return 2;
+            return exit_rc;
         }
     } else {
         fd = open(device, O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
+            int transient = (errno == EACCES || errno == EPERM);
             if (check_only) {
                 printf("unavailable device=%s reason=%s\n", device, strerror(errno));
-                return 2;
+                return transient ? 1 : 2;
             }
             fprintf(stderr, "error: cannot open %s: %s\n", device, strerror(errno));
             return 1;

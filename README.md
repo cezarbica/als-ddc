@@ -84,7 +84,7 @@ During packaging, `build-deb.sh` compiles `drm_lightmap` and runs `drm_lightmap 
 Install the generated package (replace version if bumped):
 
 ```bash
-sudo apt install ./dist/als-ddc_1.2.1_amd64.deb
+sudo apt install ./dist/als-ddc_1.2.2_amd64.deb
 ```
 
 > **Note:** When installing a local `.deb` from inside your home directory, `apt` may print a harmless `Notice: Download is performed unsandboxed as root ... '_apt'`. You can ignore it (or install with `sudo dpkg -i`).
@@ -93,7 +93,7 @@ What the package installs and configures:
 - **Dependencies:** `python3 (>= 3.10)`, `python3-usb`, `ddcutil`, `libusb-0.1-4`, `arduino-cli`, `libcap2-bin`.
 - **Binaries:** `/usr/bin/als-ddc-daemon`, `/usr/bin/drm_lightmap` (granted `cap_sys_admin+ep` in `postinst` so DRM framebuffers can be read without root), `/usr/bin/als-ddc-setup`.
 - **Config:** `/lib/udev/rules.d/99-digiusb.rules`, `/usr/lib/systemd/user/als-ddc.service`, and firmware source under `/usr/share/als-ddc/firmware/als_pt19_digiusb/`.
-- **Post-install:** reloads udev rules and runs `als-ddc-setup` as your user, which **asks before recompiling/flashing** the Digispark firmware and then enables/restarts `als-ddc.service`.
+- **Post-install:** reloads udev rules and runs `als-ddc-setup` as your user, which **asks before recompiling/flashing** the Digispark firmware, removes any legacy `default.target.wants/als-ddc.service` symlink if present, and then enables/restarts `als-ddc.service` under `graphical-session.target`.
 
 ## 4. Updating Firmware Later
 

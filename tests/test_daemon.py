@@ -334,6 +334,89 @@ class TestBootResilience(unittest.TestCase):
         self.assertIn("After=graphical-session.target", text)
         self.assertIn("WantedBy=graphical-session.target", text)
 
+    def test_setup_cleans_stale_default_target_symlink_only_when_needed(self) -> None:
+        import re
+        import socket
+        import stat
+        import subprocess
+        import tempfile
+
+        build_deb = os.path.abspath(os.path.join(HOST_DIR, "..", "packaging", "build-deb.sh"))
+        with open(build_deb, encoding="utf-8") as f:
+            src = f.read()
+        match = re.search(
+            r'cat > "\$\{STAGE_DIR\}/usr/bin/als-ddc-setup" <<\'EOF\'\n(.*?)\nEOF',
+            src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, "Could not extract als-ddc-setup from build-deb.sh")
+        setup_script = match.group(1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            setup_path = os.path.join(tmp, "als-ddc-setup")
+            with open(setup_path, "w", encoding="utf-8") as f:
+                f.write(setup_script)
+            os.chmod(setup_path, os.stat(setup_path).st_mode | stat.S_IXUSR)
+
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            log_file = os.path.join(tmp, "systemctl.log")
+            # Stub python3, arduino-cli, ddcutil, and systemctl
+            stubs = {
+                "python3": "#!/bin/sh\nexit 0\n",
+                "arduino-cli": "#!/bin/sh\nexit 0\n",
+                "ddcutil": "#!/bin/sh\nexit 0\n",
+                "systemctl": f'#!/bin/sh\necho "$@" >> "{log_file}"\nexit 0\n',
+            }
+            for name, body in stubs.items():
+                p = os.path.join(bin_dir, name)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(body)
+                os.chmod(p, 0o755)
+
+            # Create a dummy Unix socket at $XDG_RUNTIME_DIR/bus
+            rt_dir = os.path.join(tmp, "run")
+            os.makedirs(rt_dir)
+            sock_path = os.path.join(rt_dir, "bus")
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.bind(sock_path)
+            try:
+                cfg_home = os.path.join(tmp, "config")
+                stale_dir = os.path.join(cfg_home, "systemd", "user", "default.target.wants")
+                os.makedirs(stale_dir)
+                stale_link = os.path.join(stale_dir, "als-ddc.service")
+                os.symlink("/usr/lib/systemd/user/als-ddc.service", stale_link)
+
+                env = dict(os.environ)
+                env.update({
+                    "HOME": tmp,
+                    "XDG_CONFIG_HOME": cfg_home,
+                    "XDG_RUNTIME_DIR": rt_dir,
+                    "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                })
+
+                # Case 1: stale legacy symlink exists -> removed and logged
+                res1 = subprocess.run([setup_path, "--skip-firmware"], env=env, text=True, capture_output=True)
+                self.assertEqual(res1.returncode, 0, res1.stderr)
+                self.assertFalse(os.path.lexists(stale_link))
+                self.assertIn("Removing legacy symlink", res1.stdout)
+                with open(log_file, encoding="utf-8") as f:
+                    calls = f.read()
+                self.assertIn("--user reenable als-ddc.service", calls)
+                self.assertIn("--user restart als-ddc.service", calls)
+
+                # Case 2: already clean -> no cleanup message, still succeeds
+                os.remove(log_file)
+                res2 = subprocess.run([setup_path, "--skip-firmware"], env=env, text=True, capture_output=True)
+                self.assertEqual(res2.returncode, 0, res2.stderr)
+                self.assertNotIn("Removing legacy symlink", res2.stdout)
+                with open(log_file, encoding="utf-8") as f:
+                    calls2 = f.read()
+                self.assertIn("--user reenable als-ddc.service", calls2)
+                self.assertIn("--user restart als-ddc.service", calls2)
+            finally:
+                sock.close()
+
 
 if __name__ == "__main__":
     unittest.main()
